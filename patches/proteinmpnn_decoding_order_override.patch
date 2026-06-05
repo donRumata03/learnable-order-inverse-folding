@@ -1,0 +1,27 @@
+diff --git a/protein_mpnn_utils.py b/protein_mpnn_utils.py
+index a8fd008..803ff66 100644
+--- a/protein_mpnn_utils.py
++++ b/protein_mpnn_utils.py
+@@ -1101,7 +1101,7 @@ class ProteinMPNN(nn.Module):
+ 
+ 
+ 
+-    def sample(self, X, randn, S_true, chain_mask, chain_encoding_all, residue_idx, mask=None, temperature=1.0, omit_AAs_np=None, bias_AAs_np=None, chain_M_pos=None, omit_AA_mask=None, pssm_coef=None, pssm_bias=None, pssm_multi=None, pssm_log_odds_flag=None, pssm_log_odds_mask=None, pssm_bias_flag=None, bias_by_res=None):
++    def sample(self, X, randn, S_true, chain_mask, chain_encoding_all, residue_idx, mask=None, temperature=1.0, omit_AAs_np=None, bias_AAs_np=None, chain_M_pos=None, omit_AA_mask=None, pssm_coef=None, pssm_bias=None, pssm_multi=None, pssm_log_odds_flag=None, pssm_log_odds_mask=None, pssm_bias_flag=None, bias_by_res=None, decoding_order_override=None):
+         device = X.device
+         # Prepare node and edge embeddings
+         E, E_idx = self.features(X, mask, residue_idx, chain_encoding_all)
+@@ -1116,7 +1116,12 @@ class ProteinMPNN(nn.Module):
+ 
+         # Decoder uses masked self-attention
+         chain_mask = chain_mask*chain_M_pos*mask #update chain_M to include missing regions
+-        decoding_order = torch.argsort((chain_mask+0.0001)*(torch.abs(randn))) #[numbers will be smaller for places where chain_M = 0.0 and higher for places where chain_M = 1.0]
++        if decoding_order_override is None:
++            decoding_order = torch.argsort((chain_mask+0.0001)*(torch.abs(randn))) #[numbers will be smaller for places where chain_M = 0.0 and higher for places where chain_M = 1.0]
++        else:
++            decoding_order = decoding_order_override.to(device=device, dtype=torch.long)
++            if decoding_order.dim() == 1:
++                decoding_order = decoding_order[None, :].repeat(X.shape[0], 1)
+         mask_size = E_idx.shape[1]
+         permutation_matrix_reverse = torch.nn.functional.one_hot(decoding_order, num_classes=mask_size).float()
+         order_mask_backward = torch.einsum('ij, biq, bjp->bqp',(1-torch.triu(torch.ones(mask_size,mask_size, device=device))), permutation_matrix_reverse, permutation_matrix_reverse)

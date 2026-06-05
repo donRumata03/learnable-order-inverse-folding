@@ -1,0 +1,4 @@
+target_id,pdb_path,chain_id,native_seq,split
+toy_helix,order_learning/data/toy_helix.pdb,A,ACDEFGHI,debug
+toy_helix_train,order_learning/data/toy_helix.pdb,A,ACDEFGHI,train
+toy_helix_val,order_learning/data/toy_helix.pdb,A,ACDEFGHI,val

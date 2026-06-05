@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+cache/
+results/
+experiments/
+external/
+.idea/
+*.tar.gz
+.venv/
+venv/
