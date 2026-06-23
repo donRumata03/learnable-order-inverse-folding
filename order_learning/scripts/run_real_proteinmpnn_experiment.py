@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from order_learning.evaluation.cheap_metrics import order_diagnostics, recovery_by_regions
-from order_learning.features.extract_static_features import compute_contact_features, probs_to_uncertainty
+from order_learning.features.extract_static_features import build_target_features, compute_contact_features, probs_to_uncertainty
 from order_learning.orders.cmaes_search import run_cmaes_search, save_cma_results
 from order_learning.orders.heuristics import make_order
 from order_learning.orders.loarm_policy import CachedOrderFeatures, OrderPolicy, TrainConfig, sample_order, train_reinforce
@@ -189,7 +189,16 @@ def _prepare_targets(rows: list[dict], backend: RealProteinMPNNBackend, cache_di
         except Exception as exc:
             print(f"Skipping {target_id}: ProteinMPNN featurization failed: {exc}")
             continue
-        features = _features_from_mpnn_target(mpnn_target, probs)
+        try:
+            features = build_target_features(
+                row["pdb_path"],
+                chain_id,
+                mpnn_target.native_seq,
+                mpnn_probs=probs,
+            )
+        except Exception as exc:
+            print(f"{target_id}: static PDB feature extraction failed ({exc}); using ProteinMPNN-coordinate fallback")
+            features = _features_from_mpnn_target(mpnn_target, probs)
         arrays = {k: v for k, v in features.items() if isinstance(v, np.ndarray)}
         np.savez_compressed(cache_dir / f"{target_id}.npz", **arrays)
         metadata = {

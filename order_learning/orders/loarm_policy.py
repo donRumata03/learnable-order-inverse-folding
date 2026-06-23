@@ -12,6 +12,7 @@ from typing import Callable
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from .weighted_greedy import CONTINUOUS_FEATURES, FEATURE_NAMES, feature_matrix
@@ -23,13 +24,16 @@ FEATURE_INDEX = {name: idx for idx, name in enumerate(FEATURE_NAMES)}
 class OrderPolicy(nn.Module):
     def __init__(self, input_dim: int = len(FEATURE_NAMES), hidden_dim: int = 64):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, 1),
-        )
+        if hidden_dim <= 0:
+            self.net = nn.Linear(input_dim, 1)
+        else:
+            self.net = nn.Sequential(
+                nn.Linear(input_dim, hidden_dim),
+                nn.ReLU(),
+                nn.Linear(hidden_dim, hidden_dim),
+                nn.ReLU(),
+                nn.Linear(hidden_dim, 1),
+            )
 
     def forward(self, features_t: torch.Tensor, available_mask: torch.Tensor) -> torch.Tensor:
         logits = self.net(features_t).squeeze(-1)
@@ -111,6 +115,18 @@ class CachedOrderFeatures:
         diff = coords[:, None, :] - coords[None, :, :]
         self.dist_ca = torch.as_tensor(np.sqrt(np.sum(diff * diff, axis=-1)), dtype=torch.float32, device=self.device)
         self.static_matrix = self._build_static_matrix(features)
+        extra = np.asarray(features.get("policy_extra_features", np.zeros((length, 0), dtype=np.float32)), dtype=np.float32)
+        if extra.ndim == 1:
+            extra = extra[:, None]
+        if extra.shape[0] != length:
+            raise ValueError(f"policy_extra_features must have {length} rows, got {extra.shape}")
+        if extra.shape[1] > 0:
+            extra = np.nan_to_num(extra, nan=0.0, posinf=0.0, neginf=0.0)
+            mask = self.design_mask.detach().cpu().numpy()
+            for col in range(extra.shape[1]):
+                extra[:, col] = _zscore_np(extra[:, col], mask)
+            extra_t = torch.as_tensor(extra, dtype=torch.float32, device=self.device)
+            self.static_matrix = torch.cat([self.static_matrix, extra_t], dim=1)
 
     def _build_static_matrix(self, features: dict) -> torch.Tensor:
         length = self.length
@@ -182,6 +198,51 @@ class CachedOrderFeatures:
         return self
 
 
+@dataclass
+class ImitationStateCache:
+    feature_matrices: torch.Tensor
+    available_masks: torch.Tensor
+    actions: torch.Tensor
+
+    def to(self, device: str | torch.device) -> "ImitationStateCache":
+        device = torch.device(device)
+        self.feature_matrices = self.feature_matrices.to(device)
+        self.available_masks = self.available_masks.to(device)
+        self.actions = self.actions.to(device)
+        return self
+
+
+def build_imitation_state_cache(cached: CachedOrderFeatures, target_order: np.ndarray) -> ImitationStateCache:
+    feature_matrices = []
+    available_masks = []
+    actions = []
+    selected = torch.zeros(cached.length, dtype=torch.bool, device=cached.device)
+    frontier_count = torch.zeros(cached.length, dtype=torch.float32, device=cached.device)
+    min_dist = torch.full((cached.length,), float("inf"), dtype=torch.float32, device=cached.device)
+    neg_min_dist = torch.zeros(cached.length, dtype=torch.float32, device=cached.device)
+    for idx in np.asarray(target_order, dtype=np.int64):
+        idx_int = int(idx)
+        if not bool(cached.design_mask[idx_int]) or bool(selected[idx_int]):
+            continue
+        feature_matrices.append(cached.matrix_from_dynamic(frontier_count, neg_min_dist))
+        available_masks.append(cached.design_mask & ~selected)
+        actions.append(idx_int)
+        selected[idx_int] = True
+        frontier_count = frontier_count + cached.contact_adj[:, idx_int]
+        min_dist = torch.minimum(min_dist, cached.dist_ca[:, idx_int])
+        neg_min_dist = -min_dist
+    if not actions:
+        empty_features = torch.zeros((0, cached.length, cached.static_matrix.shape[1]), dtype=torch.float32, device=cached.device)
+        empty_masks = torch.zeros((0, cached.length), dtype=torch.bool, device=cached.device)
+        empty_actions = torch.zeros((0,), dtype=torch.long, device=cached.device)
+        return ImitationStateCache(empty_features, empty_masks, empty_actions)
+    return ImitationStateCache(
+        torch.stack(feature_matrices),
+        torch.stack(available_masks),
+        torch.as_tensor(actions, dtype=torch.long, device=cached.device),
+    )
+
+
 def sample_order_cached(
     policy: OrderPolicy,
     cached: CachedOrderFeatures,
@@ -227,6 +288,8 @@ def _zscore_np(values: np.ndarray, mask: np.ndarray) -> np.ndarray:
 
 
 def imitation_loss(policy: OrderPolicy, features: dict, target_order: np.ndarray, design_mask=None) -> torch.Tensor:
+    if isinstance(features, CachedOrderFeatures):
+        return imitation_loss_cached(policy, features, target_order)
     length = _feature_length(features)
     selected = np.zeros(length, dtype=bool)
     losses = []
@@ -237,6 +300,47 @@ def imitation_loss(policy: OrderPolicy, features: dict, target_order: np.ndarray
         losses.append(-torch.log(probs[int(idx)].clamp_min(1e-8)))
         selected[int(idx)] = True
     return torch.stack(losses).mean()
+
+
+def imitation_loss_cached(
+    policy: OrderPolicy,
+    cached: CachedOrderFeatures,
+    target_order: np.ndarray,
+) -> torch.Tensor:
+    policy_device = next(policy.parameters()).device
+    if cached.device != policy_device:
+        cached = cached.to(policy_device)
+    selected = torch.zeros(cached.length, dtype=torch.bool, device=policy_device)
+    frontier_count = torch.zeros(cached.length, dtype=torch.float32, device=policy_device)
+    min_dist = torch.full((cached.length,), float("inf"), dtype=torch.float32, device=policy_device)
+    neg_min_dist = torch.zeros(cached.length, dtype=torch.float32, device=policy_device)
+    losses = []
+    for idx in np.asarray(target_order, dtype=np.int64):
+        idx_int = int(idx)
+        if not bool(cached.design_mask[idx_int]) or bool(selected[idx_int]):
+            continue
+        fm = cached.matrix_from_dynamic(frontier_count, neg_min_dist)
+        available = cached.design_mask & ~selected
+        probs = policy(fm, available)
+        losses.append(-torch.log(probs[idx_int].clamp_min(1e-8)))
+        selected[idx_int] = True
+        frontier_count = frontier_count + cached.contact_adj[:, idx_int]
+        min_dist = torch.minimum(min_dist, cached.dist_ca[:, idx_int])
+        neg_min_dist = -min_dist
+    if not losses:
+        return torch.zeros((), dtype=torch.float32, device=policy_device, requires_grad=True)
+    return torch.stack(losses).mean()
+
+
+def imitation_loss_state_cache(policy: OrderPolicy, state_cache: ImitationStateCache) -> torch.Tensor:
+    policy_device = next(policy.parameters()).device
+    if state_cache.feature_matrices.device != policy_device:
+        state_cache = state_cache.to(policy_device)
+    if int(state_cache.actions.numel()) == 0:
+        return torch.zeros((), dtype=torch.float32, device=policy_device, requires_grad=True)
+    logits = policy.net(state_cache.feature_matrices).squeeze(-1)
+    logits = logits.masked_fill(~state_cache.available_masks.bool(), torch.finfo(logits.dtype).min)
+    return F.cross_entropy(logits, state_cache.actions)
 
 
 @dataclass
@@ -302,6 +406,68 @@ def train_reinforce(
             "epoch": epoch,
             "loss": float(np.mean(epoch_losses)) if epoch_losses else 0.0,
             "reward": float(np.mean(epoch_rewards)) if epoch_rewards else 0.0,
+        }
+        history.append(row)
+        if out_path:
+            torch.save({"model_state_dict": policy.state_dict(), "epoch": epoch, "history": history}, out_path / "checkpoint.pt")
+    return history
+
+
+def train_imitation(
+    policy: OrderPolicy,
+    targets: list[dict],
+    target_order_fn: Callable[[dict], np.ndarray],
+    config: TrainConfig,
+    out_dir: str | Path | None = None,
+) -> list[dict]:
+    """Fast order-only training by imitating precomputed teacher orders.
+
+    This avoids ProteinMPNN calls inside the epoch loop. ProteinMPNN remains
+    frozen and is only needed to build teacher orders/evaluate the final policy.
+    """
+
+    if config.device:
+        policy.to(torch.device(config.device))
+    policy_device = next(policy.parameters()).device
+    optimizer = torch.optim.Adam(policy.parameters(), lr=config.lr)
+    history: list[dict] = []
+    out_path = Path(out_dir) if out_dir else None
+    if out_path:
+        out_path.mkdir(parents=True, exist_ok=True)
+    if config.cache_features:
+        for target in targets:
+            if "_loarm_cached_features" not in target:
+                target["_loarm_cached_features"] = CachedOrderFeatures(
+                    target["features"], target.get("design_mask"), device=policy_device
+                )
+            if "_loarm_teacher_order" not in target:
+                target["_loarm_teacher_order"] = np.asarray(target_order_fn(target), dtype=np.int64)
+            if "_loarm_imitation_state_cache" not in target:
+                target["_loarm_imitation_state_cache"] = build_imitation_state_cache(
+                    target["_loarm_cached_features"], target["_loarm_teacher_order"]
+                )
+
+    for epoch in range(config.epochs):
+        epoch_losses = []
+        for target in targets:
+            state_cache = target.get("_loarm_imitation_state_cache")
+            if state_cache is None:
+                policy_features = target.get("_loarm_cached_features", target["features"])
+                teacher_order = target.get("_loarm_teacher_order")
+                if teacher_order is None:
+                    teacher_order = np.asarray(target_order_fn(target), dtype=np.int64)
+                loss = imitation_loss(policy, policy_features, teacher_order, target.get("design_mask"))
+            else:
+                loss = imitation_loss_state_cache(policy, state_cache)
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(policy.parameters(), config.grad_clip)
+            optimizer.step()
+            epoch_losses.append(float(loss.detach().cpu()))
+        row = {
+            "epoch": epoch,
+            "loss": float(np.mean(epoch_losses)) if epoch_losses else 0.0,
+            "reward": 0.0,
         }
         history.append(row)
         if out_path:

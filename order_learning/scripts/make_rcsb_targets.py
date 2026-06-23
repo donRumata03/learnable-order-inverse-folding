@@ -7,10 +7,12 @@ compatible with the real ProteinMPNN experiment runner.
 from __future__ import annotations
 
 import argparse
+import random
 import csv
 import json
 import time
 import urllib.request
+from collections import Counter
 from pathlib import Path
 
 
@@ -22,6 +24,10 @@ def main() -> None:
     parser.add_argument("--min-length", type=int, default=60)
     parser.add_argument("--max-length", type=int, default=250)
     parser.add_argument("--resolution-max", type=float, default=2.2)
+    parser.add_argument("--candidate-multiplier", type=int, default=8)
+    parser.add_argument("--shuffle-seed", type=int, default=None)
+    parser.add_argument("--max-prefix-count", type=int, default=0)
+    parser.add_argument("--dedupe-sequence", action="store_true")
     parser.add_argument("--sleep", type=float, default=0.05)
     args = parser.parse_args()
 
@@ -30,13 +36,25 @@ def main() -> None:
     out_targets.parent.mkdir(parents=True, exist_ok=True)
     pdb_dir.mkdir(parents=True, exist_ok=True)
 
-    candidates = _query_rcsb(args.num_targets * 5, args.min_length, args.max_length, args.resolution_max)
+    candidates = _query_rcsb(
+        args.num_targets * args.candidate_multiplier,
+        args.min_length,
+        args.max_length,
+        args.resolution_max,
+    )
+    if args.shuffle_seed is not None:
+        random.Random(args.shuffle_seed).shuffle(candidates)
     rows = []
     seen = set()
+    seen_sequences = set()
+    prefix_counts: Counter[str] = Counter()
     for item in candidates:
         entry_id, chain_id = _parse_instance_identifier(item["identifier"])
         target_id = f"{entry_id}_{chain_id}"
         if target_id in seen:
+            continue
+        prefix = entry_id[:3]
+        if args.max_prefix_count > 0 and prefix_counts[prefix] >= args.max_prefix_count:
             continue
         seen.add(target_id)
         pdb_path = pdb_dir / f"{entry_id}.pdb"
@@ -45,6 +63,15 @@ def main() -> None:
         except Exception as exc:
             print(f"skip {target_id}: download failed: {exc}")
             continue
+        if args.dedupe_sequence:
+            sequence = _atom_sequence(pdb_path, chain_id)
+            if not sequence:
+                print(f"skip {target_id}: no ATOM sequence for chain {chain_id}")
+                continue
+            if sequence in seen_sequences:
+                print(f"skip {target_id}: duplicate exact sequence")
+                continue
+            seen_sequences.add(sequence)
         split = _split_for_count(len(rows), args.num_targets)
         rows.append(
             {
@@ -54,6 +81,7 @@ def main() -> None:
                 "split": split,
             }
         )
+        prefix_counts[prefix] += 1
         print(f"{len(rows):03d}/{args.num_targets}: {target_id} {split}")
         if len(rows) >= args.num_targets:
             break
@@ -78,6 +106,31 @@ def _split_for_count(index: int, total: int) -> str:
 
 
 def _query_rcsb(rows: int, min_length: int, max_length: int, resolution_max: float) -> list[dict]:
+    page_size = 1000
+    results = []
+    for start in range(0, rows, page_size):
+        batch = _query_rcsb_page(
+            start,
+            min(page_size, rows - start),
+            min_length,
+            max_length,
+            resolution_max,
+        )
+        if not batch:
+            break
+        results.extend(batch)
+        if len(batch) < page_size:
+            break
+    return results
+
+
+def _query_rcsb_page(
+    start: int,
+    rows: int,
+    min_length: int,
+    max_length: int,
+    resolution_max: float,
+) -> list[dict]:
     query = {
         "query": {
             "type": "group",
@@ -123,7 +176,7 @@ def _query_rcsb(rows: int, min_length: int, max_length: int, resolution_max: flo
         },
         "return_type": "polymer_instance",
         "request_options": {
-            "paginate": {"start": 0, "rows": rows},
+            "paginate": {"start": start, "rows": rows},
             "sort": [{"sort_by": "rcsb_entry_info.resolution_combined", "direction": "asc"}],
             "results_content_type": ["experimental"],
         },
@@ -158,6 +211,50 @@ def _download_pdb(entry_id: str, path: Path) -> None:
     if not data.startswith(b"HEADER") and not data.startswith(b"TITLE") and b"\nATOM" not in data:
         raise ValueError("download does not look like PDB content")
     path.write_bytes(data)
+
+
+AA3_TO_1 = {
+    "ALA": "A",
+    "ARG": "R",
+    "ASN": "N",
+    "ASP": "D",
+    "CYS": "C",
+    "GLN": "Q",
+    "GLU": "E",
+    "GLY": "G",
+    "HIS": "H",
+    "ILE": "I",
+    "LEU": "L",
+    "LYS": "K",
+    "MET": "M",
+    "PHE": "F",
+    "PRO": "P",
+    "SER": "S",
+    "THR": "T",
+    "TRP": "W",
+    "TYR": "Y",
+    "VAL": "V",
+    "MSE": "M",
+}
+
+
+def _atom_sequence(path: Path, chain_id: str) -> str:
+    residues = []
+    seen = set()
+    with path.open("r", encoding="utf-8", errors="ignore") as handle:
+        for line in handle:
+            if not line.startswith("ATOM"):
+                continue
+            if line[21].strip() != chain_id:
+                continue
+            residue_key = (line[22:26].strip(), line[26].strip())
+            if residue_key in seen:
+                continue
+            seen.add(residue_key)
+            aa = AA3_TO_1.get(line[17:20].strip())
+            if aa is not None:
+                residues.append(aa)
+    return "".join(residues)
 
 
 if __name__ == "__main__":

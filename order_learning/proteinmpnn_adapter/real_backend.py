@@ -137,6 +137,17 @@ class RealProteinMPNNBackend:
         return probs.detach().cpu().numpy().astype(np.float32)
 
     @torch.no_grad()
+    def encoder_embeddings(self, target: FeaturizedTarget) -> np.ndarray:
+        E, E_idx = self.model.features(target.X, target.mask, target.residue_idx, target.chain_encoding_all)
+        h_V = torch.zeros((E.shape[0], E.shape[1], E.shape[-1]), device=E.device)
+        h_E = self.model.W_e(E)
+        mask_attend = self.utils.gather_nodes(target.mask.unsqueeze(-1), E_idx).squeeze(-1)
+        mask_attend = target.mask.unsqueeze(-1) * mask_attend
+        for layer in self.model.encoder_layers:
+            h_V, h_E = layer(h_V, h_E, E_idx, target.mask, mask_attend)
+        return h_V[0, : len(target.native_seq)].detach().cpu().numpy().astype(np.float32)
+
+    @torch.no_grad()
     def score_native_with_order(self, batch, native_seq: str, order, **kwargs) -> dict:
         target = self._target_from_batch(batch)
         order = normalize_order(order, length=len(target.native_seq), design_mask=kwargs.get("design_mask"))

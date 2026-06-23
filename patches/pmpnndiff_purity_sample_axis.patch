@@ -1,0 +1,7 @@
+diff --git a/models/diffusion_lms.py b/models/diffusion_lms.py
+--- a/models/diffusion_lms.py
++++ b/models/diffusion_lms.py
+@@
+-            x_0_dist = dists.Categorical(logits=log_prob)
++            x_0_dist = dists.Categorical(logits=log_prob.permute(0, 2, 1))
+             sampled_seq = x_0_dist.sample().long()

@@ -8,6 +8,7 @@ structural biology binaries.
 from __future__ import annotations
 
 import math
+import shutil
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -137,7 +138,7 @@ def _try_dssp_or_fallback(
         parser = PDBParser(QUIET=True)
         structure = parser.get_structure(pdb_path.stem, str(pdb_path))
         model = next(structure.get_models())
-        dssp = DSSP(model, str(pdb_path))
+        dssp = DSSP(model, str(pdb_path), dssp=_dssp_executable())
         ss3 = np.zeros((length, 3), dtype=np.float32)
         rsa = np.full(length, 0.5, dtype=np.float32)
         for idx, (chain, resseq, icode) in enumerate(residue_ids):
@@ -153,7 +154,7 @@ def _try_dssp_or_fallback(
             rsa[idx] = float(record[3]) if record[3] != "NA" else 0.5
         return ss3, np.clip(rsa, 0.0, 1.0)
     except Exception as exc:
-        warnings.warn(f"DSSP unavailable ({exc}); using coil secondary structure and RSA=0.5.")
+        warnings.warn(f"DSSP unavailable ({exc}); trying MDTraj secondary-structure/RSA fallback.")
 
     try:
         import mdtraj as md
@@ -175,6 +176,17 @@ def _try_dssp_or_fallback(
     ss3[:, 2] = 1.0
     rsa = np.full(length, 0.5, dtype=np.float32)
     return ss3, rsa
+
+
+def _dssp_executable() -> str:
+    for name in ("mkdssp", "dssp"):
+        found = shutil.which(name)
+        if found:
+            return found
+    local_wrapper = Path(__file__).resolve().parents[2] / "tools" / "mkdssp.bat"
+    if local_wrapper.exists():
+        return str(local_wrapper)
+    return "mkdssp"
 
 
 def compute_contact_features(

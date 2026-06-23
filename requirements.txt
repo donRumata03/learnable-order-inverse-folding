@@ -1,5 +1,9 @@
-numpy
+numpy<2
 pytest
 biopython
 cmaes
 torch
+mdtraj
+pytorch_lightning
+torchtyping
+huggingface-hub<1.0
